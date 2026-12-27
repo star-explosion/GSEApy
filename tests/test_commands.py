@@ -897,7 +897,7 @@ class TestEnrichrClass:
             background=None,
             no_plot=True,
         )
-        gmt = {"TERM1": ["A", "B", "C"]}
+        gmt = {"TERM1": ["A", "B", "B"], "TERM2": ["B", "C"], "TERM3": []}
         bg = enr.parse_background(gmt)
         assert isinstance(bg, set)
         assert bg == {"A", "B", "C"}

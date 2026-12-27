@@ -652,8 +652,8 @@ class Enrichr(EnrichrAPI):
             # use all genes in the dict input as background if background is None
             if gmt:
                 bg = set()
-                for _, genes in gmt.items():
-                    bg = bg.union(set(genes))
+                for genes in gmt.values():
+                    bg.update(genes)
                 self._logger.info(f"  Background is not set! Use all {len(bg)} genes in {self._gs}.")
                 self._bg = bg
         elif np.isscalar(self.background):
