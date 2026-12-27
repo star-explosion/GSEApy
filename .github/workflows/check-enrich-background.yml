@@ -1,0 +1,102 @@
+name: Check enrichment reports and maps with the updated background
+on:
+  push:
+    branches: ['verify/enrich-reports-d6798e5']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    env:
+      PYTHONHASHSEED: '23'
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d6798e56eb832874b47c0042b244d34c3e274cbd
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Confirm parent and patch
+        run: |
+          test "$(git rev-parse HEAD)" = d6798e56eb832874b47c0042b244d34c3e274cbd
+          test "$(git rev-parse HEAD^)" = 7631c4e47015fd3f22a9206398a17a6edd25e4d2
+          git diff --check HEAD^ HEAD
+          git diff HEAD^ HEAD
+          git show HEAD^:gseapy/enrichr.py > "$RUNNER_TEMP/original.py"
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+      - name: Install upstream test dependencies
+        run: uv sync --extra test
+      - name: Check membership, order, explicit backgrounds and repeated calls
+        run: |
+          for seed in 0 23 103; do
+            PYTHONHASHSEED=$seed uv run python -u - <<'PY'
+          import copy, random
+          import importlib.util, os, platform, statistics, time
+          from pathlib import Path
+          import gseapy as gp
+          from gseapy.enrichr import Enrichr
+          import pandas as pd
+          import numpy as np
+          import scipy
+          original=Path(os.environ['RUNNER_TEMP'])/'original.py'
+          assert Path(gp.__file__).samefile('gseapy/__init__.py')
+          assert original.read_text().replace('for _, genes in gmt.items():\n                    bg = bg.union(set(genes))','for genes in gmt.values():\n                    bg.update(genes)') == Path('gseapy/enrichr.py').read_text()
+          spec=importlib.util.spec_from_file_location('gseapy._original',original)
+          parent=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(parent)
+          methods=(parent.Enrichr.parse_background,Enrichr.parse_background)
+          print('ENV',platform.python_version(),gp.__version__,np.__version__,pd.__version__,scipy.__version__)
+          print('CPU', next(line for line in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in line))
+          print('CONTROL hash seed', os.environ['PYTHONHASHSEED'])
+          import tempfile
+          from collections import Counter
+          seed = os.environ['PYTHONHASHSEED']
+          def compare(query, lib, top):
+              rows=[]
+              for fn in methods:
+                  Enrichr.parse_background=fn
+                  with tempfile.TemporaryDirectory() as outdir:
+                      out=gp.enrich(gene_list=query,gene_sets=lib,background=None,outdir=outdir,no_plot=True)
+                      full=out.results.copy()
+                      out.close()
+                      report,=Path(outdir).glob('*.reports.txt')
+                      raw=report.read_bytes()
+                      frame=pd.read_csv(report,sep='\t',keep_default_na=False)
+                      nodes,edges=gp.enrichment_map(frame,top_term=top,cutoff=1)
+                      rows.append((raw,full,frame,nodes,edges))
+              old,new=rows
+              res=[int(old[0]!=new[0])]
+              for idx in range(1,5):
+                  x,y=old[idx],new[idx]
+                  res.append(int(not x.equals(y)))
+                  field,sep=('Genes',';') if idx<4 else ('overlap_genes',',')
+                  for df in (x,y):
+                      if len(df):
+                          df[field]=df[field].map(lambda val: tuple(sorted(val.split(sep))))
+                  pd.testing.assert_frame_equal(x,y,check_exact=True)
+              return res,(len(old[1]),len(old[3]),len(old[4]))
+          if seed=='23':
+              for f in ('h.all.v7.0.symbols.gmt','enrichr.KEGG_2016.gmt','enrichr.GO_Biological_Process_2021.gmt'):
+                  diff,sizes=compare('tests/data/gene_list.txt','tests/extdata/'+f,50)
+                  print('RESULT fixture',f,'rows,nodes,edges',sizes,'differences',diff)
+                  assert sum(diff)==0
+          for mode in ('complete','partial','oversized','sparse'):
+              counts=np.zeros(5,int)
+              edges=0
+              for n in range(4,52):
+                  pool=[f'GENE{i}' for i in range(n)]
+                  random.Random(n).shuffle(pool)
+                  lib={'ONE':pool[:n//2]+pool[:2],'TWO':pool[n//3:],'THREE':pool[::3]}
+                  if mode!='sparse':lib['ALL']=pool[:]
+                  query=pool+pool[:1]+['OFF'] if mode=='complete' else pool[::2]
+                  if mode in ('oversized','sparse'):
+                      query=query+[f'OTHER{i}' for i in range(n)]
+                  diff,sizes=compare(query,lib,10)
+                  counts+=diff
+                  edges+=sizes[-1]
+              print('CHECK',seed,mode,'48 matched after ordering names. Total edges',edges,'raw,full,tsv,nodes,edges with ordering differences',counts.tolist())
+          PY
+          done
