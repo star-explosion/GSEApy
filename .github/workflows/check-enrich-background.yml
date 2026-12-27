@@ -1,0 +1,85 @@
+name: Compare hit lists and statistics for overlapping and complete backgrounds
+on:
+  push:
+    branches: ['verify/background-sets-d6798e5']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    env:
+      PYTHONHASHSEED: '23'
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d6798e56eb832874b47c0042b244d34c3e274cbd
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Confirm parent and patch
+        run: |
+          test "$(git rev-parse HEAD)" = d6798e56eb832874b47c0042b244d34c3e274cbd
+          test "$(git rev-parse HEAD^)" = 7631c4e47015fd3f22a9206398a17a6edd25e4d2
+          git diff --check HEAD^ HEAD
+          git diff HEAD^ HEAD
+          git show HEAD^:gseapy/enrichr.py > "$RUNNER_TEMP/original.py"
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+      - name: Install upstream test dependencies
+        run: uv sync --extra test
+      - name: Check membership, order, explicit backgrounds and repeated calls
+        run: |
+          for seed in 0 23 103; do
+            PYTHONHASHSEED=$seed uv run python -u - <<'PY'
+          import copy, random
+          import importlib.util, os, platform, statistics, time
+          from pathlib import Path
+          import gseapy as gp
+          from gseapy.enrichr import Enrichr
+          import pandas as pd
+          import numpy as np
+          import scipy
+          original=Path(os.environ['RUNNER_TEMP'])/'original.py'
+          assert Path(gp.__file__).samefile('gseapy/__init__.py')
+          assert original.read_text().replace('for _, genes in gmt.items():\n                    bg = bg.union(set(genes))','for genes in gmt.values():\n                    bg.update(genes)') == Path('gseapy/enrichr.py').read_text()
+          spec=importlib.util.spec_from_file_location('gseapy._original',original)
+          parent=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(parent)
+          methods=(parent.Enrichr.parse_background,Enrichr.parse_background)
+          print('ENV',platform.python_version(),gp.__version__,np.__version__,pd.__version__,scipy.__version__)
+          print('CPU', next(line for line in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in line))
+          print('CONTROL hash seed', os.environ['PYTHONHASHSEED'])
+          for label in ('symbols','entrez','explicit','multiple','complete','partial'):
+              exact=0
+              for n in range(4,52):
+                  rng=random.Random(n)
+                  pool=[str(100+i) if label=='entrez' else f'GENE{i}' for i in range(n)]
+                  rng.shuffle(pool)
+                  terms={'ONE':pool[:n//2]+pool[:2],'TWO':pool[n//3:],'THREE':pool[::3]}
+                  if label in ('complete','partial'):
+                      terms['ALL']=pool[:]
+                  libraries=[terms,{'FOUR':pool[:3],'FIVE':pool[-2:]}] if label=='multiple' else terms
+                  bg=pool[:n//2+1] if label=='explicit' else None
+                  query=pool[::2] if label=='partial' else pool+pool[:1]+['9999' if label=='entrez' else 'OFF']
+                  results=[]
+                  for method in methods:
+                      Enrichr.parse_background=method
+                      inputs=copy.deepcopy(libraries)
+                      out=gp.enrich(gene_list=query,gene_sets=inputs,background=bg,outdir=None,no_plot=True)
+                      assert len(out.results)>0
+                      results.append((out._bg,out.results.copy(),inputs))
+                      out.close()
+                  a,b=results
+                  assert a[0]==b[0] and a[2]==b[2]
+                  x,y=a[1],b[1]
+                  if x.equals(y):exact+=1
+                  elif exact==n-4:
+                      idx=next(k for k,(left,right) in enumerate(zip(x.Genes,y.Genes)) if left!=right)
+                      print('CONTROL first difference',label,n,x.Term.iloc[idx],x.Genes.iloc[idx],y.Genes.iloc[idx])
+                  for df in (x,y):df['Genes']=df['Genes'].map(lambda v: sorted(v.split(';')))
+                  pd.testing.assert_frame_equal(x,y,check_exact=True)
+              print('CHECK',label,'48 matched statistics and gene membership; exact display order',exact)
+          PY
+          done
