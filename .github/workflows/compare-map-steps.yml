@@ -1,0 +1,107 @@
+name: Isolate the cost of categorical normalization from enrichment map speedups
+on:
+  push:
+    branches: ['verify/map-stages-2cd013a']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    env:
+      PYTHONHASHSEED: '71'
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2cd013a26390a4017e49e8f6d238ea65af8a61a8
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Confirm parent and patch
+        run: |
+          test "$(git rev-parse HEAD)" = 2cd013a26390a4017e49e8f6d238ea65af8a61a8
+          test "$(git rev-parse HEAD^^)" = 7631c4e47015fd3f22a9206398a17a6edd25e4d2
+          test "$(git rev-parse HEAD^)" = b27c242c185995b6d9056f89fa830bf502c085cd
+          git diff --check HEAD^^ HEAD
+          git diff HEAD^^ HEAD
+          git show HEAD^^:gseapy/plot.py > "$RUNNER_TEMP/original.py"
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86
+        with:
+          python-version: "3.13"
+      - name: Install upstream test dependencies
+        run: uv sync --extra test
+      - name: Compare equivalent outputs before timing each stage
+        run: |
+          set -eu
+          git show HEAD^:gseapy/plot.py > "$RUNNER_TEMP/fix.py"
+          cat > check_steps.py <<'PY'
+          import importlib.util, itertools, os, platform, sys, time, statistics
+          from pathlib import Path
+          import gseapy as gp
+          import pandas as pd
+          import numpy as np
+          assert Path(gp.__file__).samefile("gseapy/__init__.py")
+          assert pd.__version__==sys.argv[1]
+          print('ENV',platform.python_version(),pd.__version__,np.__version__,os.environ['PYTHONHASHSEED'])
+          print('CPU',next(l for l in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in l))
+          def load(name):
+              spec=importlib.util.spec_from_file_location('gseapy._'+name,Path(os.environ['RUNNER_TEMP'])/(name+'.py'))
+              mod=importlib.util.module_from_spec(spec)
+              spec.loader.exec_module(mod)
+              return mod.enrichment_map
+          funcs=[load('original'),load('fix'),gp.enrichment_map]
+          def equal(a,b):
+              for left,right in zip(a,b):
+                  pd.testing.assert_frame_equal(left,right,check_exact=True)
+          def audit(nodes,edges):
+              groups=[set(s.split(';')) for s in nodes['Genes']]
+              pairs=[(i,j) for i,j in itertools.combinations(range(len(groups)),2) if groups[i]&groups[j]]
+              assert len(edges)==len(pairs)
+              for row,(i,j) in zip(edges.itertuples(),pairs):
+                  assert (row.src_idx,row.targ_idx)==(i,j)
+                  assert (row.src_name,row.targ_name)==(nodes.Term.iloc[i],nodes.Term.iloc[j])
+                  a,b=groups[i],groups[j]
+                  assert set(row.overlap_genes.split(','))==a&b
+                  assert row.jaccard_coef==len(a&b)/len(a|b)
+                  assert row.overlap_coef==len(a&b)/min(len(a),len(b))
+          for lib in ['KEGG_2016','GO_Biological_Process_2021']:
+              obj=gp.enrich(gene_list='tests/data/gene_list.txt',gene_sets='tests/extdata/enrichr.'+lib+'.gmt',background=None,outdir=None,no_plot=True)
+              table=obj.results
+              obj.close()
+              for categorical in (False,True):
+                  frame=table.astype({'Genes':'category'}) if categorical else table
+                  before=frame.copy(deep=True)
+                  for cap in [1,10,100]:
+                      kwargs={} if cap==10 else {'top_term':cap}
+                      expected=funcs[1](frame,**kwargs)
+                      audit(*expected)
+                      equal(expected,funcs[2](frame,**kwargs))
+                      old=funcs[0](frame,**kwargs)
+                      old_valid=all(x.equals(y) for x,y in zip(old,expected))
+                      print('CHECK',lib,categorical,cap,len(expected[0]),len(old[1]),len(expected[1]),old_valid)
+                      if not old_valid:
+                          assert categorical and pd.__version__=='3.0.2'
+                          pd.testing.assert_frame_equal(old[0],expected[0],check_exact=True)
+                      versions=[0,1,2] if old_valid else [1,2]
+                      for i in versions:
+                          for _ in range(2):equal(expected,funcs[i](frame,**kwargs))
+                      times={i:[] for i in versions}
+                      for order in list(itertools.permutations(versions))*(2 if old_valid else 6):
+                          for i in order:
+                              start=time.perf_counter_ns()
+                              out=funcs[i](frame,**kwargs)
+                              ms=(time.perf_counter_ns()-start)/1e6
+                              times[i].append(ms)
+                              equal(expected,out)
+                              del out
+                      pd.testing.assert_frame_equal(before,frame,check_exact=True)
+                      print('SAMPLE',lib,categorical,cap,times)
+                      med={i:round(statistics.median(v),4) for i,v in times.items()}
+                      print('TIME',lib,categorical,cap,med,'wins vs fix',sum(a>b for a,b in zip(times[1],times[2])),'of 12')
+          PY
+          for version in 3.0.2 3.1.2; do
+            uv pip install "pandas==$version" "pyarrow==23.0.1"
+            uv run --no-sync python -u check_steps.py "$version"
+            uv run --no-sync pytest -q tests/test_enrichment_map.py
+          done
+          git diff --exit-code HEAD -- gseapy tests

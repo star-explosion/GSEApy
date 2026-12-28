@@ -1,2 +1,0 @@
-include LICENSE README.rst requirements.txt Cargo.toml
-recursive-include src *.rs
