@@ -50,6 +50,19 @@ jobs:
           maps=(parent.enrichment_map,gp.enrichment_map)
           print('ENV',platform.python_version(),gp.__version__,np.__version__,pd.__version__)
           print('CPU', next(line for line in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in line))
+          def variant(kind):
+              code=Path('gseapy/plot.py').read_text()
+              target='genes = self.data.iloc[:, gene_loc].str.split(";")'
+              assert code.count(target)==1
+              if kind=='object':
+                  code=code.replace(target,'genes = self.data.iloc[:, gene_loc].astype(object).str.split(";")')
+              else:
+                  code=code.replace(target,'genes = self.data.iloc[:, gene_loc]').replace('[set(g) for g in genes]','[set(g.split(";")) for g in genes]')
+              import types
+              mod=types.ModuleType('gseapy.'+kind)
+              mod.__package__='gseapy'
+              exec(compile(code,kind+'.py','exec'),mod.__dict__)
+              return mod.enrichment_map
           def match(x,y):
               for left,right in zip(x,y):
                   pd.testing.assert_frame_equal(left,right,check_exact=True)
@@ -64,10 +77,7 @@ jobs:
                   assert i<j and common and (i,j) not in seen
                   seen.add((i,j))
                   assert row.src_name==nodes.Term.iloc[i] and row.targ_name==nodes.Term.iloc[j]
-                  listed=row.overlap_genes.split(',')
-                  if sorted(listed)!=sorted(common):
-                      if seed=='0':print('DIAG',label,fmt,n,i,j,'listed',repr(listed)[:100],'common',repr(sorted(common))[:100],'series',repr(nodes[col].iloc[i])[:130],repr(nodes[col].iloc[j])[:130],'vectorized',repr(nodes[col].str.split(';').iloc[i])[:140],flush=True)
-                      raise AssertionError('membership')
+                  assert sorted(row.overlap_genes.split(','))==sorted(common)
                   assert row.jaccard_coef==len(common)/len(a|b)
                   assert row.overlap_coef==len(common)/min(len(a),len(b))
               assert seen=={(i,j) for i,a in enumerate(gs) for j,b in enumerate(gs) if i<j and not a.isdisjoint(b)}
@@ -95,7 +105,26 @@ jobs:
           if __name__=='__main__' and sys.argv[1]=='verify':
               seed=os.environ['PYTHONHASHSEED']
               total=0
-              shared=[]
+              diff=0
+              variants=(variant('object'),variant('direct'))
+              for col in ('Genes','Lead_genes'):
+                  for data in (['X',np.nan],['X',pd.NA],[1,2],[1],['A;B',1],['A;B',None],['X;', 'X;']):
+                      df=pd.DataFrame({'Term':['a','b'][:len(data)],'Adjusted P-value':[0.01]*len(data),col:data})
+                      states=[]
+                      for fn in (maps[0],*variants):
+                          try:fn(df)
+                          except Exception as exc:states.append(type(exc).__name__)
+                          else:states.append('ok')
+                      if seed=='0':print('INVALID',pd.__version__,col,repr(data),states)
+              for col in ('Genes','Lead_genes'):
+                  df=pd.DataFrame({'Term':['left','right','isolated'],'Adjusted P-value':[.01,.02,.03],col:pd.Categorical(['CCL2;CD40;THBS4','CD44;CD40;IL10RB','E'])})
+                  for name,fn in zip(('baseline','object','direct'),(maps[0],*variants)):
+                      z=fn(df)
+                      if seed=='0':print('CASE',col,name,'edges',len(z[1]),repr(z[1].overlap_genes.tolist())[:160])
+                      if name!='baseline':
+                          check(*z)
+                          assert list(z[1].overlap_genes)==['CD40']
+
               for label in ('go','kegg','rank','sparse'):
                   f=pd.read_pickle(label+'.pkl')
                   genes='Lead_genes' if label=='rank' else 'Genes'
@@ -109,21 +138,23 @@ jobs:
                       for n in (1,10,100):
                           config=args(label)
                           config['top_term']=n
-                          old,new=(fn(frame,**config) for fn in maps)
-                          match(old,new)
-                          assert old[1].overlap_genes.tolist()==new[1].overlap_genes.tolist()
-                          try:
-                              check(*new)
-                          except AssertionError as exc:
-                              try:check(*old)
-                              except AssertionError as e:assert e.args==exc.args
-                              else:raise
-                              shared.append((label,fmt,n,repr(exc)))
+                          old=maps[0](frame,**config)
+                          new,second=(fn(frame,**config)for fn in variants)
+                          check(*new)
+                          match(new,second)
+                          if fmt=='category':
+                              control=frame.copy()
+                              control[genes]=control[genes].astype(object)
+                              compare=maps[0](control,**config)
+                              pd.testing.assert_frame_equal(compare[1],new[1],check_exact=True)
+                              pd.testing.assert_frame_equal(old[0],new[0],check_exact=True)
+                              if not old[1].equals(new[1]):diff+=1
+                          else:match(old,new)
                           pd.testing.assert_frame_equal(backup,frame,check_exact=True)
                           if n==100 and fmt=='original':
                               print('ORDER',label,seed,len(old[0]),len(old[1]),'ordered gene fields identical')
                           total+=1
-              print('MATCH',seed,total,'exact maps vs master. Both fail independent check:',len(shared),shared[:6])
+              print('MATCH',seed,total,'maps checked. Category outputs corrected:',diff)
           if __name__=='__main__' and sys.argv[1]=='measure':
               label,idx=sys.argv[2:]
               frame=pd.read_pickle(label+'.pkl')
@@ -140,6 +171,11 @@ jobs:
       - name: Compare the same hash seed on original, categorical, Python and Arrow strings
         run: |
           uv pip install 'pyarrow==23.0.1'
+          for seed in 0 1 23 71 314159; do
+            PYTHONHASHSEED=$seed uv run --no-sync python map_code.py verify
+          done
+          uv pip install 'pandas==2.3.3'
+          uv run --no-sync python map_code.py prepare
           for seed in 0 1 23 71 314159; do
             PYTHONHASHSEED=$seed uv run --no-sync python map_code.py verify
           done
