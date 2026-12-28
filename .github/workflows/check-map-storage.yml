@@ -1,0 +1,79 @@
+name: Test categorical gene list splitting across pandas and optional Arrow storage
+on:
+  push:
+    branches: ['verify/category-storage-2cd013a']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    env:
+      PYTHONHASHSEED: '71'
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2cd013a26390a4017e49e8f6d238ea65af8a61a8
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Confirm parent and patch
+        run: |
+          test "$(git rev-parse HEAD)" = 2cd013a26390a4017e49e8f6d238ea65af8a61a8
+          test "$(git rev-parse HEAD^^)" = 7631c4e47015fd3f22a9206398a17a6edd25e4d2
+          test "$(git rev-parse HEAD^)" = b27c242c185995b6d9056f89fa830bf502c085cd
+          git diff --check HEAD^^ HEAD
+          git diff HEAD^^ HEAD
+          git show HEAD^^:gseapy/plot.py > "$RUNNER_TEMP/original.py"
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86
+        with:
+          python-version: "3.13"
+      - name: Install upstream test dependencies
+        run: uv sync --extra test
+      - name: Confirm pandas storage and compare stock and fixed maps on the two minimal inputs
+        run: |
+          set -euo pipefail
+          cat > check_storage.py <<'PY'
+          import importlib.util, os
+          from pathlib import Path
+          import pandas as pd
+          import gseapy as gp
+          import sys
+          assert Path(gp.__file__).samefile('gseapy/__init__.py')
+          spec=importlib.util.spec_from_file_location('gseapy._original',Path(os.environ['RUNNER_TEMP'])/'original.py')
+          before=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(before)
+          arrow=importlib.util.find_spec('pyarrow') is not None
+          assert arrow==(sys.argv[1]=='arrow')
+          assert pd.__version__==sys.argv[2]
+          print("ENV",pd.__version__,'arrow installed',arrow,'default storage',pd.options.mode.string_storage)
+          rows=['CCL2;CD40;THBS4','CD44;CD40;IL10RB','EGFR']
+          for storage in ['default','python']+(['pyarrow'] if arrow else []):
+              if storage!='default':pd.options.mode.string_storage=storage
+              for col in ['Genes','Lead_genes']:
+                  df=pd.DataFrame({'Term':['left','right','isolated'],'Adjusted P-value':[0.01,0.02,0.03],col:pd.Categorical(rows)})
+                  split=df[col].str.split(';')
+                  material=df[col].astype(object).str.split(';')
+                  assert material.tolist()==[r.split(';') for r in rows]
+                  _,old=before.enrichment_map(df)
+                  _,edges=gp.enrichment_map(df)
+                  assert edges.overlap_genes.tolist()==['CD40']
+                  assert edges.iloc[0].jaccard_coef==1/5 and edges.iloc[0].overlap_coef==1/3
+                  raw=df.astype({col:object})
+                  pd.testing.assert_frame_equal(before.enrichment_map(raw)[1],edges,check_exact=True)
+                  pd.testing.assert_frame_equal(gp.enrichment_map(raw)[1],edges,check_exact=True)
+                  print('RESULT',pd.__version__,arrow,storage,col,'split',type(split.iloc[0]).__name__,'sample',repr(split.iloc[0]),'edges',len(old),'->',len(edges),'unchanged',old.equals(edges))
+          print('MATCH ordinary gene lists and fixed categorical maps')
+          PY
+          if uv run --no-sync python -c "import importlib.util,sys;sys.exit(0 if importlib.util.find_spec('pyarrow') else 1)"; then
+            uv pip uninstall pyarrow
+          fi
+          for mode in plain arrow; do
+            if [ "$mode" = arrow ]; then uv pip install 'pyarrow==23.0.1'; fi
+            for version in 2.3.3 3.0.2 3.1.2; do
+              uv pip install "pandas==$version"
+              uv run --no-sync python -u check_storage.py "$mode" "$version"
+              uv run --no-sync pytest -q tests/test_enrichment_map.py
+            done
+          done
+          git diff --exit-code HEAD -- gseapy tests
