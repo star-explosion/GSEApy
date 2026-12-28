@@ -1102,7 +1102,8 @@ class DotPlot(object):
         # nodes = []
         nodes = self.data.reset_index(drop=True)
         nodes.index.name = "node_idx"
-        genes = self.data.iloc[:, gene_loc].str.split(";")
+        # With categorical input pandas 3 can turn the split lists into strings.
+        genes = self.data.iloc[:, gene_loc].astype(object).str.split(";")
         # ns_loc = self.data.columns.get_loc("Hits_ratio")
         edge_list = []
         for i in range(num_nodes):
