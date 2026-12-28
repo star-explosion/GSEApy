@@ -1091,7 +1091,7 @@ class DotPlot(object):
         group_loc = None
         if self.x is not None:
             group_loc = self.data.columns.get_loc(self.x)
-        term_loc = self.data.columns.get_loc(self.y)  # "Terms"
+        terms = self.data[self.y].array
         if "Genes" in self.data.columns:
             gene_loc = self.data.columns.get_loc("Genes")
         elif "Lead_genes" in self.data.columns:
@@ -1104,25 +1104,21 @@ class DotPlot(object):
         nodes.index.name = "node_idx"
         # With categorical input pandas 3 can turn the split lists into strings.
         genes = self.data.iloc[:, gene_loc].astype(object).str.split(";")
-        # ns_loc = self.data.columns.get_loc("Hits_ratio")
+        gene_sets = [set(g) for g in genes] if num_nodes > 1 else []
         edge_list = []
-        for i in range(num_nodes):
-            # nodes.append([i, self.data.iloc[i, term_loc], self.data.iloc[i, ns_loc]])
-            # if group_loc is not None:
-            #     nodes[-1].append(self.data.iloc[i, group_loc])
+        for i, set_i in enumerate(gene_sets):
             for j in range(i + 1, num_nodes):
-                set_i = set(genes.iloc[i])
-                set_j = set(genes.iloc[j])
+                set_j = gene_sets[j]
                 ov = set_i.intersection(set_j)
                 if len(ov) < 1:
                     continue
-                jaccard_coefficient = len(ov) / len(set_i.union(set_j))
+                jaccard_coefficient = len(ov) / (len(set_i) + len(set_j) - len(ov))
                 overlap_coefficient = len(ov) / min(len(set_i), len(set_j))
                 edge = [
                     i,
                     j,
-                    self.data.iloc[i, term_loc],
-                    self.data.iloc[j, term_loc],
+                    terms[i],
+                    terms[j],
                     jaccard_coefficient,
                     overlap_coefficient,
                     ",".join(ov),
