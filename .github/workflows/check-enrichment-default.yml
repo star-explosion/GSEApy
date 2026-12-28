@@ -1,0 +1,130 @@
+name: Check enrichment maps at the default significance threshold
+on:
+  push:
+    branches: ['verify/edgelist-default-4458987']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    env:
+      PYTHONHASHSEED: '71'
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 44589875a06afd2e328781e5e349c4bcd5f8fb7a
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Confirm parent and patch
+        run: |
+          test "$(git rev-parse HEAD)" = 44589875a06afd2e328781e5e349c4bcd5f8fb7a
+          test "$(git rev-parse HEAD^)" = 7631c4e47015fd3f22a9206398a17a6edd25e4d2
+          git diff --check HEAD^ HEAD
+          git diff HEAD^ HEAD
+          git show HEAD^:gseapy/plot.py > "$RUNNER_TEMP/original.py"
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+      - name: Install upstream test dependencies
+        run: uv sync --extra test
+      - name: Check formatting and both gene column formats
+        run: |
+          uv run ruff format --check gseapy tests/test_enrichment_map.py
+          uv run pytest tests/test_enrichment_map.py -q
+      - name: Compare full maps on identical input
+        run: |
+          uv run python -u - <<'PY'
+          import gc, random, tracemalloc
+          import importlib.util, os, platform, statistics, time
+          from pathlib import Path
+          import gseapy as gp
+          import pandas as pd
+          import numpy as np
+          original=Path(os.environ['RUNNER_TEMP'])/'original.py'
+          assert Path(gp.__file__).samefile('gseapy/__init__.py')
+          spec=importlib.util.spec_from_file_location('gseapy._original',original)
+          parent=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(parent)
+          maps=(parent.enrichment_map,gp.enrichment_map)
+          print('ENV',platform.python_version(),gp.__version__,np.__version__,pd.__version__)
+          print('CPU', next(line for line in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in line))
+          def match(x,y):
+              for left,right in zip(x,y):
+                  pd.testing.assert_frame_equal(left,right,check_exact=True)
+          def check(nodes,edges):
+              col='Genes' if 'Genes' in nodes else 'Lead_genes'
+              gs=[set(v.split(';')) for v in nodes[col]]
+              seen=set()
+              for row in edges.itertuples():
+                  i,j=row.src_idx,row.targ_idx
+                  a,b=gs[i],gs[j]
+                  common=a & b
+                  assert i<j and common and (i,j) not in seen
+                  seen.add((i,j))
+                  assert row.src_name==nodes.Term.iloc[i] and row.targ_name==nodes.Term.iloc[j]
+                  assert sorted(row.overlap_genes.split(','))==sorted(common)
+                  assert row.jaccard_coef==len(common)/len(a|b)
+                  assert row.overlap_coef==len(common)/min(len(a),len(b))
+              assert seen=={(i,j) for i,a in enumerate(gs) for j,b in enumerate(gs) if i<j and not a.isdisjoint(b)}
+          def get_data(lib):
+              obj=gp.enrich(gene_list='tests/data/gene_list.txt',gene_sets=lib,background=None,outdir=None,no_plot=True)
+              df=obj.results
+              obj.close()
+              return df
+          import inspect
+          for f in maps:
+              params=inspect.signature(f).parameters
+              assert params['top_term'].default==10 and params['cutoff'].default==0.05
+              assert params['column'].default=='Adjusted P-value'
+          def bench(label,frame,kwargs,lib=None):
+              def run(v):
+                  return maps[v](frame if lib is None else get_data(lib),**kwargs)
+              before=frame.copy(deep=True)
+              expected=run(0)
+              check(*expected)
+              match(expected,run(1))
+              assert len(expected[0])==min(kwargs.get('top_term',10),int((frame['Adjusted P-value']<=0.05).sum()))
+              times=[[],[]]
+              for i in range(12):
+                  for v in (i%2,1-i%2):
+                      start=time.perf_counter_ns()
+                      result=run(v)
+                      times[v].append((time.perf_counter_ns()-start)/1e6)
+                      match(expected,result)
+                      del result
+              mem=[[],[]]
+              if lib is None:
+                  for i in range(4):
+                      for v in (i%2,1-i%2):
+                          gc.collect()
+                          tracemalloc.start()
+                          result=run(v)
+                          mem[v].append(tracemalloc.get_traced_memory()[1])
+                          tracemalloc.stop()
+                          match(expected,result)
+                          del result
+              pd.testing.assert_frame_equal(frame,before,check_exact=True)
+              a,b=map(statistics.median,times)
+              print('RESULT',label,'nodes/edges',len(expected[0]),len(expected[1]),'med ms',round(a,4),round(b,4),'wins',sum(x>y for x,y in zip(*times)),'of 12','median traced peak', [int(statistics.median(x))for x in mem if x])
+          for f in ('h.all.v7.0.symbols.gmt','enrichr.KEGG_2016.gmt','enrichr.GO_Biological_Process_2021.gmt'):
+              lib='tests/extdata/'+f
+              frame=get_data(lib)
+              kept=int((frame['Adjusted P-value']<=0.05).sum())
+              print('INPUT',f,len(frame),'significant',kept)
+              if not kept:
+                  import pytest
+                  for fn in maps:
+                      with pytest.raises(ValueError, match='No enrich terms when cutoff'):
+                          fn(frame)
+                  print('CHECK',f,'empty selection raises matching error; excluded from timings')
+                  continue
+              bench(f+' default',frame,{})
+              if kept>10:
+                  bench(f+' top100',frame,dict(top_term=100))
+              if 'KEGG' in f:
+                  for n in (1,2,3):
+                      if n<=kept:bench(f+' top'+str(n),frame,dict(top_term=n))
+              bench(f+' read-enrich-default-map',frame,{},lib)
+          PY
