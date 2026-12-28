@@ -1,0 +1,148 @@
+name: Check enrichment graphs with NaN-aware color limits in both merge orders
+on:
+  push:
+    branches: ['verify/graph-integration-2cd013a']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    env:
+      PYTHONHASHSEED: '71'
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2cd013a26390a4017e49e8f6d238ea65af8a61a8
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Confirm parent and patch
+        run: |
+          test "$(git rev-parse HEAD)" = 2cd013a26390a4017e49e8f6d238ea65af8a61a8
+          test "$(git rev-parse HEAD^^)" = 7631c4e47015fd3f22a9206398a17a6edd25e4d2
+          test "$(git rev-parse HEAD^)" = b27c242c185995b6d9056f89fa830bf502c085cd
+          git diff --check HEAD^^ HEAD
+          git diff HEAD^^ HEAD
+          git show HEAD^^:gseapy/plot.py > "$RUNNER_TEMP/original.py"
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86
+        with:
+          python-version: "3.13"
+      - name: Install upstream test dependencies
+        run: uv sync --extra test
+      - name: Combine the exact reviewed changes in either merge order
+        run: |
+          set -euo pipefail
+          peer=454a2f49560adc2a70d2aa9b8d770de2a78128cf
+          git fetch --no-tags --depth=2 https://github.com/zqfang/GSEApy.git refs/pull/395/head
+          test "$(git rev-parse FETCH_HEAD)" = "$peer"
+          test "$(git rev-parse "$peer^")" = "$(git rev-parse HEAD^^)"
+          test "$(git diff --name-only HEAD^^ "$peer")" = "$(printf 'gseapy/plot.py\ntests/test_heatmap_nan.py')"
+          test "$(git diff --name-only HEAD^^ HEAD)" = "$(printf 'gseapy/plot.py\ntests/test_enrichment_map.py')"
+          a=$(git merge-tree --write-tree HEAD "$peer")
+          b=$(git merge-tree --write-tree "$peer" HEAD)
+          test "$a" = "$b"
+          echo "MATCH both merge orders $a"
+          git diff --stat HEAD "$a"
+          git show "$peer:gseapy/plot.py" > "$RUNNER_TEMP/nan_only.py"
+          git show HEAD:gseapy/plot.py > "$RUNNER_TEMP/map_only.py"
+          git show HEAD^:gseapy/plot.py > "$RUNNER_TEMP/fix_only.py"
+          git restore --source="$a" --worktree -- gseapy/plot.py tests/test_heatmap_nan.py
+          git add -- gseapy/plot.py tests/test_heatmap_nan.py
+          test "$(git write-tree)" = "$a"
+          git diff --exit-code -- gseapy tests
+          git diff --check HEAD "$a"
+          uv run ruff format --check gseapy tests/test_enrichment_map.py
+          uv run pytest tests -q
+      - name: Verify graph exports using the documented NetworkX edge attributes
+        run: |
+          set -euo pipefail
+          cat > compare_graphs.py <<'PY'
+          import importlib.util, os, platform
+          from pathlib import Path
+          import pandas as pd
+          import pyarrow, networkx as nx, gseapy as gp
+          import matplotlib.pyplot as plt
+          import numpy as np
+          from itertools import combinations
+          print("ENV",platform.python_version(),pd.__version__,nx.__version__,pyarrow.__version__)
+          here=Path.cwd()
+          assert Path(gp.__file__).samefile(here/'gseapy/__init__.py')
+          def read(name):
+              spec=importlib.util.spec_from_file_location('gseapy.'+name,Path(os.environ['RUNNER_TEMP'])/(name+'.py'))
+              module=importlib.util.module_from_spec(spec)
+              spec.loader.exec_module(module)
+              return module
+          old,peer,fix,patch=[read(x) for x in ['original','nan_only','fix_only','map_only']]
+          def compare(x,y):
+              for a,b in zip(x,y,strict=True):
+                  pd.testing.assert_frame_equal(a,b,check_exact=True,check_categorical=True)
+          def graph(pair):
+              return nx.from_pandas_edgelist(pair[1],source='src_idx',target='targ_idx',edge_attr=['jaccard_coef','overlap_coef','overlap_genes'])
+          def keys(g):
+              return {tuple(sorted(e)) for e in g.edges}
+          def audit(pair,col):
+              nodes,edges=pair
+              sets=[set(row.split(';')) for row in nodes[col]]
+              expected={(i,j) for i,j in combinations(range(len(nodes)),2) if sets[i]&sets[j]}
+              net=graph(pair)
+              assert keys(net)==expected and len(edges)==len(expected)
+              for i,j,data in net.edges(data=True):
+                  a,b=sets[i],sets[j]
+                  assert data['jaccard_coef']==len(a&b)/len(a|b)
+                  assert data['overlap_coef']==len(a&b)/min(len(a),len(b))
+                  assert set(data['overlap_genes'].split(','))==a&b
+              for row in edges.itertuples():
+                  assert nodes.loc[row.src_idx,'Term']==row.src_name and nodes.loc[row.targ_idx,'Term']==row.targ_name
+              return net
+          kegg='tests/extdata/enrichr.KEGG_2016.gmt'
+          go='tests/extdata/enrichr.GO_Biological_Process_2021.gmt'
+          for name,lib in [('KEGG',kegg),('GO',go),('prerank',kegg)]:
+              if name=='prerank':
+                  obj=gp.prerank('tests/data/edb/gsea_data.gsea_data.rnk',lib,outdir=None,seed=42,method='permutation',permutation_num=10,min_size=1,threads=1,no_plot=True)
+                  frame=obj.res2d.copy()
+                  gene='Lead_genes'
+                  opts=dict(column='NES')
+              else:
+                  obj=gp.enrich(gene_list='tests/data/gene_list.txt',gene_sets=lib,background=None,outdir=None,no_plot=True)
+                  frame=obj.results.copy()
+                  obj.close()
+                  gene='Genes'
+                  opts={}
+              plain=frame.copy()
+              plain[gene]=plain[gene].astype(object)
+              cat=frame.copy()
+              cat[gene]=cat[gene].astype('category')
+              for n in (10,100):
+                  args=dict(top_term=n,**opts)
+                  expected=old.enrichment_map(plain,**args)
+                  oldcat=old.enrichment_map(cat,**args)
+                  compare(oldcat,peer.enrichment_map(cat,**args))
+                  fixed=gp.enrichment_map(cat,**args)
+                  ref=audit(expected,gene)
+                  got=audit(fixed,gene)
+                  assert nx.utils.graphs_equal(ref,got)
+                  pd.testing.assert_frame_equal(fixed[1],expected[1],check_exact=True)
+                  for kind,df in [('object',plain),('category',cat),('string',frame.astype({gene:'string[python]'})),('arrow',frame.astype({gene:'string[pyarrow]'}))]:
+                      before=df.copy(deep=True)
+                      result=gp.enrichment_map(df,**args)
+                      compare(fix.enrichment_map(df,**args),result)
+                      compare(patch.enrichment_map(df,**args),result)
+                      pd.testing.assert_frame_equal(result[1],expected[1],check_exact=True)
+                      pd.testing.assert_frame_equal(df,before,check_exact=True)
+                      assert nx.utils.graphs_equal(ref,audit(result,gene))
+                  prev=graph(oldcat)
+                  extra=keys(prev)-keys(ref)
+                  missing=keys(ref)-keys(prev)
+                  bad=sum(prev[i][j]!=ref[i][j] for i,j in keys(prev)&keys(ref))
+                  print('RESULT',name,n,'nodes',len(fixed[0]),'expected and fixed edges',len(ref.edges),'old categorical edges',len(prev.edges),'extra',len(extra),'missing',len(missing),'changed attributes',bad)
+                  print('MATCH',name,n,'four dtypes checked against independent overlaps, merge, RC and fix-only')
+                  plt.close('all')
+          PY
+          uv pip install 'networkx==3.5' 'pyarrow==23.0.1'
+          for version in 3.0.2 2.3.3; do
+            uv pip install "pandas==$version"
+            uv run --no-sync pytest -q tests/test_enrichment_map.py tests/test_heatmap_nan.py
+            uv run --no-sync python -u compare_graphs.py
+          done
+          git diff --exit-code -- gseapy tests
