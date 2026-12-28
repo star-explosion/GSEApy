@@ -1,0 +1,280 @@
+name: Compare map order, dtypes and process memory on repository gene sets
+on:
+  push:
+    branches: ['verify/map-categorical-2cd013a']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    env:
+      PYTHONHASHSEED: '71'
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2cd013a26390a4017e49e8f6d238ea65af8a61a8
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Confirm parent and patch
+        run: |
+          test "$(git rev-parse HEAD)" = 2cd013a26390a4017e49e8f6d238ea65af8a61a8
+          test "$(git rev-parse HEAD^^)" = 7631c4e47015fd3f22a9206398a17a6edd25e4d2
+          test "$(git rev-parse HEAD^)" = b27c242c185995b6d9056f89fa830bf502c085cd
+          git diff --check HEAD^^ HEAD
+          git diff HEAD^^ HEAD
+          git show HEAD^^:gseapy/plot.py > "$RUNNER_TEMP/original.py"
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86
+        with:
+          python-version: "3.13"
+      - name: Install upstream test dependencies
+        run: uv sync --extra test
+      - name: Check formatting and both gene column formats
+        run: |
+          uv run ruff format --check gseapy tests/test_enrichment_map.py
+          uv run pytest tests/test_enrichment_map.py -q
+      - name: Prepare KEGG, GO and prerank input tables with the project fixtures
+        run: |
+          cat > map_code.py <<'PY'
+          import gc, random, tracemalloc
+          import importlib.util, os, platform, statistics, time
+          from pathlib import Path
+          import gseapy as gp
+          import pandas as pd
+          import numpy as np
+          original=Path(os.environ['RUNNER_TEMP'])/'original.py'
+          assert Path(gp.__file__).samefile('gseapy/__init__.py')
+          spec=importlib.util.spec_from_file_location('gseapy._original',original)
+          parent=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(parent)
+          maps=(parent.enrichment_map,gp.enrichment_map)
+          print('ENV',platform.python_version(),gp.__version__,np.__version__,pd.__version__)
+          print('CPU', next(line for line in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in line))
+          def match(x,y):
+              for left,right in zip(x,y):
+                  pd.testing.assert_frame_equal(left,right,check_exact=True)
+          def check(nodes,edges):
+              col='Genes' if 'Genes' in nodes else 'Lead_genes'
+              gs=[set(v.split(';')) for v in nodes[col]]
+              seen=set()
+              for row in edges.itertuples():
+                  i,j=row.src_idx,row.targ_idx
+                  a,b=gs[i],gs[j]
+                  common=a & b
+                  assert i<j and common and (i,j) not in seen
+                  seen.add((i,j))
+                  assert row.src_name==nodes.Term.iloc[i] and row.targ_name==nodes.Term.iloc[j]
+                  assert sorted(row.overlap_genes.split(','))==sorted(common)
+                  assert row.jaccard_coef==len(common)/len(a|b)
+                  assert row.overlap_coef==len(common)/min(len(a),len(b))
+              assert seen=={(i,j) for i,a in enumerate(gs) for j,b in enumerate(gs) if i<j and not a.isdisjoint(b)}
+          def get_data(lib):
+              obj=gp.enrich(gene_list='tests/data/gene_list.txt',gene_sets=lib,background=None,outdir=None,no_plot=True)
+              df=obj.results
+              obj.close()
+              return df
+          import sys
+          def args(label):
+              return dict(top_term=100, column='NES' if label=='rank' else 'Adjusted P-value')
+          if __name__=='__main__' and sys.argv[1]=='prepare':
+              kegg='tests/extdata/enrichr.KEGG_2016.gmt'
+              go='tests/extdata/enrichr.GO_Biological_Process_2021.gmt'
+              ranking='tests/data/edb/gsea_data.gsea_data.rnk'
+              for label,lib in [('go',go),('kegg',kegg),('rank',kegg)]:
+                  if label=='rank':
+                      pr=gp.prerank(ranking,lib,outdir=None,seed=42,method='permutation',permutation_num=10,min_size=1,threads=1,no_plot=True)
+                      frame=pr.res2d
+                  else:frame=get_data(lib)
+                  frame.to_pickle(label+'.pkl')
+                  print('INPUT',label,frame.shape)
+              sparse=pd.DataFrame({'Term':[f't{i}'for i in range(100)],'Adjusted P-value':[0.01]*100,'Genes':[';'.join(f'g{i}_{j}' for j in range(100)) for i in range(100)]})
+              sparse.to_pickle('sparse.pkl')
+          if __name__=='__main__' and sys.argv[1]=='verify':
+              seed=os.environ['PYTHONHASHSEED']
+              total=0
+              corrected=0
+              for label in ('go','kegg','rank','sparse'):
+                  f=pd.read_pickle(label+'.pkl')
+                  genes='Lead_genes' if label=='rank' else 'Genes'
+                  for fmt in ('original','category','string[python]','string[pyarrow]'):
+                      frame=f.copy(deep=True)
+                      if fmt!='original':
+                          frame['Term']=frame['Term'].astype(fmt)
+                          frame[genes]=frame[genes].astype(fmt)
+                          frame.index=pd.RangeIndex(17,17+len(frame)*3,3)
+                      backup=frame.copy(deep=True)
+                      for n in (1,10,100):
+                          config=args(label)
+                          config['top_term']=n
+                          old,new=(fn(frame,**config) for fn in maps)
+                          if fmt=='category':
+                              plain=frame.copy()
+                              plain[genes]=plain[genes].astype(object)
+                              compare=maps[0](plain,**config)
+                              pd.testing.assert_frame_equal(compare[1],new[1],check_exact=True)
+                              pd.testing.assert_frame_equal(old[0],new[0],check_exact=True)
+                              if not old[1].equals(new[1]):corrected+=1
+                          else:match(old,new)
+                          check(*new)
+                          pd.testing.assert_frame_equal(backup,frame,check_exact=True)
+                          if n==100 and fmt=='original':
+                              print('ORDER',label,seed,len(old[0]),len(old[1]),'ordered gene fields identical')
+                          total+=1
+              print('MATCH',pd.__version__,seed,total,'maps incl category vs ordinary gene IDs, changed category maps',corrected)
+          if __name__=='__main__' and sys.argv[1]=='measure':
+              label,idx=sys.argv[2:]
+              frame=pd.read_pickle(label+'.pkl')
+              gc.collect()
+              def peaks():
+                  stat=Path('/proc/self/status').read_text().splitlines()
+                  return [int(next(x for x in stat if x.startswith(k+':')).split()[1]) for k in ('VmRSS','VmHWM')]
+              before=peaks()
+              nodes,edges=maps[int(idx)](frame,**args(label))
+              after=peaks()
+              print('RSS',len(nodes),len(edges),*before,*after)
+          PY
+          uv run python map_code.py prepare
+      - name: Compare full maps on identical input
+        run: |
+          uv run python -u - <<'PY'
+          import gc, random, tracemalloc
+          import importlib.util, os, platform, statistics, time
+          from pathlib import Path
+          import gseapy as gp
+          import pandas as pd
+          import numpy as np
+          original=Path(os.environ['RUNNER_TEMP'])/'original.py'
+          assert Path(gp.__file__).samefile('gseapy/__init__.py')
+          spec=importlib.util.spec_from_file_location('gseapy._original',original)
+          parent=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(parent)
+          maps=(parent.enrichment_map,gp.enrichment_map)
+          print('ENV',platform.python_version(),gp.__version__,np.__version__,pd.__version__)
+          print('CPU', next(line for line in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in line))
+          def match(x,y):
+              for left,right in zip(x,y):
+                  pd.testing.assert_frame_equal(left,right,check_exact=True)
+          def check(nodes,edges):
+              col='Genes' if 'Genes' in nodes else 'Lead_genes'
+              gs=[set(v.split(';')) for v in nodes[col]]
+              seen=set()
+              for row in edges.itertuples():
+                  i,j=row.src_idx,row.targ_idx
+                  a,b=gs[i],gs[j]
+                  common=a & b
+                  assert i<j and common and (i,j) not in seen
+                  seen.add((i,j))
+                  assert row.src_name==nodes.Term.iloc[i] and row.targ_name==nodes.Term.iloc[j]
+                  assert sorted(row.overlap_genes.split(','))==sorted(common)
+                  assert row.jaccard_coef==len(common)/len(a|b)
+                  assert row.overlap_coef==len(common)/min(len(a),len(b))
+              assert seen=={(i,j) for i,a in enumerate(gs) for j,b in enumerate(gs) if i<j and not a.isdisjoint(b)}
+          def get_data(lib):
+              obj=gp.enrich(gene_list='tests/data/gene_list.txt',gene_sets=lib,background=None,outdir=None,no_plot=True)
+              df=obj.results
+              obj.close()
+              return df
+          import inspect
+          for f in maps:
+              params=inspect.signature(f).parameters
+              assert params['top_term'].default==10 and params['cutoff'].default==0.05
+              assert params['column'].default=='Adjusted P-value'
+          def bench(label,frame,kwargs,lib=None):
+              def run(v):
+                  return maps[v](frame if lib is None else get_data(lib),**kwargs)
+              before=frame.copy(deep=True)
+              expected=run(0)
+              check(*expected)
+              match(expected,run(1))
+              assert len(expected[0])==min(kwargs.get('top_term',10),int((frame['Adjusted P-value']<=0.05).sum()))
+              times=[[],[]]
+              for i in range(12):
+                  for v in (i%2,1-i%2):
+                      start=time.perf_counter_ns()
+                      result=run(v)
+                      times[v].append((time.perf_counter_ns()-start)/1e6)
+                      match(expected,result)
+                      del result
+              mem=[[],[]]
+              if lib is None:
+                  for i in range(4):
+                      for v in (i%2,1-i%2):
+                          gc.collect()
+                          tracemalloc.start()
+                          result=run(v)
+                          mem[v].append(tracemalloc.get_traced_memory()[1])
+                          tracemalloc.stop()
+                          match(expected,result)
+                          del result
+              pd.testing.assert_frame_equal(frame,before,check_exact=True)
+              a,b=map(statistics.median,times)
+              print('RESULT',label,'nodes/edges',len(expected[0]),len(expected[1]),'med ms',round(a,4),round(b,4),'wins',sum(x>y for x,y in zip(*times)),'of 12','median traced peak', [int(statistics.median(x))for x in mem if x])
+          for f in ('h.all.v7.0.symbols.gmt','enrichr.KEGG_2016.gmt','enrichr.GO_Biological_Process_2021.gmt'):
+              lib='tests/extdata/'+f
+              frame=get_data(lib)
+              kept=int((frame['Adjusted P-value']<=0.05).sum())
+              print('INPUT',f,len(frame),'significant',kept)
+              if not kept:
+                  import pytest
+                  for fn in maps:
+                      with pytest.raises(ValueError, match='No enrich terms when cutoff'):
+                          fn(frame)
+                  print('CHECK',f,'empty selection raises matching error; excluded from timings')
+                  continue
+              bench(f+' default',frame,{})
+              if kept>10:
+                  bench(f+' top100',frame,dict(top_term=100))
+              if 'KEGG' in f:
+                  for n in (1,2,3):
+                      if n<=kept:bench(f+' top'+str(n),frame,dict(top_term=n))
+              bench(f+' read-enrich-default-map',frame,{},lib)
+          PY
+
+      - name: Measure process RSS for the same map in fresh interpreters
+        run: |
+          uv run python -u - <<'PY'
+          import statistics,subprocess,sys
+          for label in ('go','kegg','rank','sparse'):
+              results=[[],[]]
+              for r in range(4):
+                  for k in (r%2,1-r%2):
+                      s=subprocess.check_output([sys.executable,'map_code.py','measure',label,str(k)],text=True)
+                      reply=[l for l in s.splitlines() if l.startswith('RSS ')][0]
+                      row=list(map(int,reply.split()[1:]))
+                      results[k].append(row)
+              assert len({tuple(row[:2]) for rows in results for row in rows})==1
+              for ver,rows in zip(('old','candidate'),results):
+                  print('RESULT',label,ver,'nodes edges, before RSS HWM, after RSS HWM (KiB)',list(map(statistics.median,zip(*rows))))
+                  print('SAMPLES',label,ver,rows)
+          PY
+      - name: Compare the same hash seed on original, categorical, Python and Arrow strings
+        run: |
+          uv pip install 'pyarrow==23.0.1'
+          for seed in 0 1 23 71 314159; do
+            PYTHONHASHSEED=$seed uv run --no-sync python map_code.py verify
+          done
+          uv run --no-sync pytest tests/test_enrichment_map.py -q
+          git show HEAD^^:gseapy/plot.py > gseapy/plot.py
+          rc=0
+          uv run --no-sync pytest tests/test_enrichment_map.py -q -k categorical > old.log 2>&1 || rc=$?
+          tail -25 old.log
+          test "$rc" = 1
+          grep -F '2 failed' old.log
+          git show HEAD^:gseapy/plot.py > gseapy/plot.py
+          uv run --no-sync pytest tests/test_enrichment_map.py -q -k categorical
+          git restore -- gseapy/plot.py
+          git diff --exit-code HEAD -- gseapy tests
+          uv pip install 'pandas==2.3.3'
+          uv run --no-sync pytest tests/test_enrichment_map.py -q
+          uv run --no-sync python map_code.py prepare
+          for seed in 0 1 23 71 314159; do
+            PYTHONHASHSEED=$seed uv run --no-sync python map_code.py verify
+          done
+      - name: Run the full suite in the project environment
+        if: always()
+        run: |
+          git restore -- gseapy/plot.py
+          git diff --exit-code HEAD -- gseapy tests
+          uv sync --extra test
+          uv run pytest tests -q
