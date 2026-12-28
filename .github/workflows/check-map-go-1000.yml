@@ -1,0 +1,123 @@
+name: Compare GO enrichment tables and 1000-term map requests on repository fixtures
+on:
+  push:
+    branches: ['verify/map-go-1000-2cd013a']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PYTHONHASHSEED: '71'
+      MPLBACKEND: Agg
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2cd013a26390a4017e49e8f6d238ea65af8a61a8
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Check candidate and base
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = 2cd013a26390a4017e49e8f6d238ea65af8a61a8
+          test "$(git rev-parse HEAD^)" = b27c242c185995b6d9056f89fa830bf502c085cd
+          test "$(git rev-parse HEAD^^)" = 7631c4e47015fd3f22a9206398a17a6edd25e4d2
+          test "$(git diff --name-only HEAD^^ HEAD)" = "$(printf 'gseapy/plot.py\ntests/test_enrichment_map.py')"
+          git diff --check HEAD^^ HEAD
+          git show HEAD^^:gseapy/plot.py > "$RUNNER_TEMP/original.py"
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86
+        with:
+          python-version: "3.13"
+      - name: Install and run map unit tests
+        run: |
+          uv sync --extra test
+          uv pip install "pandas==3.1.2" "pyarrow==23.0.1"
+          uv run --no-sync pytest -q tests/test_enrichment_map.py
+      - name: Time loading and enrichment through map tables, without plotting
+        run: |
+          cat > compare_go.py <<'PY'
+          from collections import defaultdict
+          import gc, importlib.util, itertools, os, platform, statistics, time
+          from pathlib import Path
+          import pandas as pd, numpy as np, gseapy as gp, pyarrow as pa
+          assert Path(gp.__file__).samefile('gseapy/__init__.py')
+          spec=importlib.util.spec_from_file_location('gseapy._original',Path(os.environ['RUNNER_TEMP'])/'original.py')
+          base=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(base)
+          maps=[base.enrichment_map,gp.enrichment_map]
+          print('ENV',platform.python_version(),pd.__version__,np.__version__,pa.__version__,os.environ['PYTHONHASHSEED'])
+          print('CPU',next(l for l in Path('/proc/cpuinfo').read_text().splitlines()if 'model name'in l))
+          def enrich():
+              obj=gp.enrich(gene_list='tests/data/gene_list.txt',gene_sets='tests/extdata/enrichr.GO_Biological_Process_2021.gmt',background=None,outdir=None,no_plot=True)
+              table=obj.results
+              obj.close()
+              return table
+          def audit(nodes,edges):
+              # Accumulate term pairs by gene independently of the pairwise loop.
+              lookup=defaultdict(list)
+              names=nodes.Term.tolist()
+              sizes=[]
+              for i,genes in enumerate(nodes.Genes):
+                  group=set(genes.split(';'))
+                  sizes.append(len(group))
+                  for gene in group:lookup[gene].append(i)
+              shared=defaultdict(set)
+              for gene,terms in lookup.items():
+                  for key in itertools.combinations(terms,2):
+                      shared[key].add(gene)
+              assert len(shared)==len(edges)
+              for edge,key in zip(edges.itertuples(),sorted(shared),strict=True):
+                  i,j=key
+                  assert (edge.src_idx,edge.targ_idx)==key
+                  assert (edge.src_name,edge.targ_name)==(names[i],names[j])
+                  hits=shared[key]
+                  assert set(edge.overlap_genes.split(','))==hits
+                  assert edge.overlap_coef==len(hits)/min(sizes[i],sizes[j])
+                  assert edge.jaccard_coef==len(hits)/(sizes[i]+sizes[j]-len(hits))
+              print('AUDIT',len(nodes),len(edges),'unique genes',len(lookup))
+          table=enrich()
+          passing=int((table['Adjusted P-value']<=.05).sum())
+          print('INPUT',len(table),passing,table.Genes.dtype)
+          cases=[{}]
+          if passing<1000:cases.append({'cutoff':1.0})
+          for kwargs in cases:
+              cutoff=kwargs.get('cutoff',.05)
+              eligible=table[table['Adjusted P-value']<=cutoff]
+              expected=maps[0](table,top_term=1000,**kwargs)
+              assert len(expected[0])==min(1000,len(eligible))
+              assert set(expected[0].Term)<=set(eligible.Term)
+              audit(*expected)
+              def equal(out):
+                  for a,b in zip(expected,out,strict=True):
+                      pd.testing.assert_frame_equal(a,b,check_exact=True,check_categorical=True)
+              equal(maps[1](table,top_term=1000,**kwargs))
+              nodes,edges=maps[1](table.astype({'Genes':'category'}),top_term=1000,**kwargs)
+              pd.testing.assert_frame_equal(edges,expected[1],check_exact=True)
+              assert nodes.Genes.tolist()==expected[0].Genes.tolist()
+              del nodes,edges
+              totals=[[],[]]
+              costs=[[],[]]
+              for r in range(8):
+                  for k in (r%2,1-r%2):
+                      gc.collect()
+                      start=time.perf_counter_ns()
+                      fresh=enrich()
+                      ready=time.perf_counter_ns()
+                      result=maps[k](fresh,top_term=1000,**kwargs)
+                      stop=time.perf_counter_ns()
+                      equal(result)
+                      pd.testing.assert_frame_equal(table,fresh,check_exact=True)
+                      del fresh,result
+                      if r>=2:
+                          totals[k].append((stop-start)/1e6)
+                          costs[k].append((stop-ready)/1e6)
+                  print('PAIR',cutoff,r)
+              for label,times in [('full',totals),('map',costs)]:
+                  old,new=map(statistics.median,times)
+                  print('RESULT cutoff',cutoff,len(expected[0]),len(expected[1]),label,'ms',round(old,3),round(new,3),'speedup',round(old/new,3),'wins',sum(x>y for x,y in zip(*times)),'of 6')
+                  print('SAMPLES',label,[[round(t,3)for t in row]for row in times])
+          PY
+          uv run --no-sync python -u compare_go.py
+          git diff --exit-code HEAD -- gseapy tests
