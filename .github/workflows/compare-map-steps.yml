@@ -1,7 +1,7 @@
-name: Isolate the cost of categorical normalization from enrichment map speedups
+name: Compare enrichment map edges with matrix products on Parquet round trips
 on:
   push:
-    branches: ['verify/map-stages-2cd013a']
+    branches: ['verify/map-parquet-labels-2cd013a']
 permissions:
   contents: read
 jobs:
@@ -30,7 +30,7 @@ jobs:
           python-version: "3.13"
       - name: Install upstream test dependencies
         run: uv sync --extra test
-      - name: Compare equivalent outputs before timing each stage
+      - name: Check shared terms from overlapping query lists using independent incidence matrices
         run: |
           set -eu
           git show HEAD^:gseapy/plot.py > "$RUNNER_TEMP/fix.py"
@@ -53,53 +53,75 @@ jobs:
           def equal(a,b):
               for left,right in zip(a,b):
                   pd.testing.assert_frame_equal(left,right,check_exact=True)
+          import pyarrow
+          print('ARROW',pyarrow.__version__)
+          raw=[x.strip()for x in Path('tests/data/gene_list.txt').read_text().splitlines() if x.strip()]
+          print('INPUT',len(raw),len(raw[::2]))
           def audit(nodes,edges):
-              groups=[set(s.split(';')) for s in nodes['Genes']]
-              pairs=[(i,j) for i,j in itertools.combinations(range(len(groups)),2) if groups[i]&groups[j]]
-              assert len(edges)==len(pairs)
-              for row,(i,j) in zip(edges.itertuples(),pairs):
-                  assert (row.src_idx,row.targ_idx)==(i,j)
-                  assert (row.src_name,row.targ_name)==(nodes.Term.iloc[i],nodes.Term.iloc[j])
-                  a,b=groups[i],groups[j]
-                  assert set(row.overlap_genes.split(','))==a&b
-                  assert row.jaccard_coef==len(a&b)/len(a|b)
-                  assert row.overlap_coef==len(a&b)/min(len(a),len(b))
-          for lib in ['KEGG_2016','GO_Biological_Process_2021']:
-              obj=gp.enrich(gene_list='tests/data/gene_list.txt',gene_sets='tests/extdata/enrichr.'+lib+'.gmt',background=None,outdir=None,no_plot=True)
-              table=obj.results
-              obj.close()
-              for categorical in (False,True):
-                  frame=table.astype({'Genes':'category'}) if categorical else table
-                  before=frame.copy(deep=True)
-                  for cap in [1,10,100]:
-                      kwargs={} if cap==10 else {'top_term':cap}
-                      expected=funcs[1](frame,**kwargs)
-                      audit(*expected)
-                      equal(expected,funcs[2](frame,**kwargs))
-                      old=funcs[0](frame,**kwargs)
-                      old_valid=all(x.equals(y) for x,y in zip(old,expected))
-                      print('CHECK',lib,categorical,cap,len(expected[0]),len(old[1]),len(expected[1]),old_valid)
-                      if not old_valid:
-                          assert categorical and pd.__version__=='3.0.2'
-                          pd.testing.assert_frame_equal(old[0],expected[0],check_exact=True)
-                      versions=[0,1,2] if old_valid else [1,2]
-                      for i in versions:
-                          for _ in range(2):equal(expected,funcs[i](frame,**kwargs))
-                      times={i:[] for i in versions}
-                      for order in list(itertools.permutations(versions))*(2 if old_valid else 6):
-                          for i in order:
-                              start=time.perf_counter_ns()
-                              out=funcs[i](frame,**kwargs)
-                              ms=(time.perf_counter_ns()-start)/1e6
-                              times[i].append(ms)
-                              equal(expected,out)
-                              del out
-                      pd.testing.assert_frame_equal(before,frame,check_exact=True)
-                      print('SAMPLE',lib,categorical,cap,times)
-                      med={i:round(statistics.median(v),4) for i,v in times.items()}
-                      print('TIME',lib,categorical,cap,med,'wins vs fix',sum(a>b for a,b in zip(times[1],times[2])),'of 12')
+              strings=nodes.Genes.tolist()
+              genes=sorted({v for s in strings for v in s.split(';')})
+              loc={v:k for k,v in enumerate(genes)}
+              matrix=np.zeros((len(strings),len(genes)),np.int64)
+              for i,s in enumerate(strings):
+                  for v in s.split(';'):matrix[i,loc[v]]=1
+              both=matrix@matrix.T
+              sizes=matrix.sum(axis=1)
+              rows,cols=np.nonzero(np.triu(both,1))
+              assert len(rows)==len(edges)
+              np.testing.assert_array_equal(rows,edges['src_idx'])
+              np.testing.assert_array_equal(cols,edges['targ_idx'])
+              matches=both[rows,cols]
+              np.testing.assert_array_equal(edges.jaccard_coef,matches/(sizes[rows]+sizes[cols]-matches))
+              np.testing.assert_array_equal(edges.overlap_coef,matches/np.minimum(sizes[rows],sizes[cols]))
+              terms=nodes.Term.tolist()
+              for i,j,edge in zip(rows,cols,edges.itertuples()):
+                  assert (edge.src_name,edge.targ_name)==(terms[i],terms[j])
+                  ids=[genes[k] for k in np.flatnonzero(matrix[i]*matrix[j])]
+                  assert sorted(edge.overlap_genes.split(','))==ids
+              return int(sum(terms[i]==terms[j]for i,j in zip(rows,cols)))
+          checked=changes=duplicate_edges=0
+          for library in ['KEGG_2016','GO_Biological_Process_2021']:
+              frames=[]
+              for j,query in enumerate([raw,raw[::2]]):
+                  o=gp.enrich(gene_list=query,gene_sets=f'tests/extdata/enrichr.{library}.gmt',
+                              background=None,outdir=None,no_plot=True)
+                  frames.append(o.results.assign(query_id=j))
+                  o.close()
+              merged=pd.concat(frames,ignore_index=False)
+              assert not merged.index.is_unique and merged.Term.duplicated().any()
+              for fmt in ('object','category'):
+                  target=merged[['Term','Genes','Adjusted P-value','Overlap','query_id']].copy()
+                  target['Genes']=target.Genes.astype(fmt)
+                  target['Term']=target.Term.astype('category')
+                  target.to_parquet('groups.parquet',engine='pyarrow',index=True)
+                  table=pd.read_parquet('groups.parquet',engine='pyarrow')
+                  snapshot=table.copy(deep=True)
+                  assert not table.index.is_unique
+                  for name in target:
+                      assert target[name].tolist()==table[name].tolist(),(name,fmt)
+                  print('STORAGE',library,fmt,len(table),str(table.Genes.dtype),str(table.Term.dtype))
+                  for cap,cutoff in [(10,.05),(100,.05),(200,1.)]:
+                      nodes,edges=funcs[2](table,top_term=cap,cutoff=cutoff)
+                      dup=audit(nodes,edges)
+                      duplicate_edges+=dup
+                      fixed=funcs[1](table,top_term=cap,cutoff=cutoff)
+                      equal(fixed,(nodes,edges))
+                      control=table.astype({'Genes':object})
+                      clean=funcs[0](control,top_term=cap,cutoff=cutoff)
+                      pd.testing.assert_frame_equal(clean[1],edges,check_exact=True)
+                      before=funcs[0](table,top_term=cap,cutoff=cutoff)
+                      pd.testing.assert_frame_equal(before[0],nodes,check_exact=True)
+                      diff=not before[1].equals(edges)
+                      if diff:
+                          assert isinstance(table.Genes.dtype,pd.CategoricalDtype)
+                          changes+=1
+                      print('PAIR',library,fmt,cap,cutoff,len(nodes),len(before[1]),len(edges),'edges_changed',diff,'same_label_edges',dup)
+                      pd.testing.assert_frame_equal(snapshot,table,check_exact=True)
+                      checked+=1
+          assert checked==12 and duplicate_edges>0
+          print('SUMMARY',pd.__version__,checked,changes,duplicate_edges)
           PY
-          for version in 3.0.2 3.1.2; do
+          for version in 2.3.3 3.0.0 3.0.1 3.0.2 3.1.2; do
             uv pip install "pandas==$version" "pyarrow==23.0.1"
             uv run --no-sync python -u check_steps.py "$version"
             uv run --no-sync pytest -q tests/test_enrichment_map.py
