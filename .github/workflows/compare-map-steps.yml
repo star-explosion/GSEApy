@@ -1,7 +1,7 @@
-name: Compare enrichment map edges with matrix products on Parquet round trips
+name: Compare GO and prerank edges from Arrow-backed string and dictionary columns
 on:
   push:
-    branches: ['verify/map-parquet-labels-2cd013a']
+    branches: ['verify/map-arrow-backend-2cd013a']
 permissions:
   contents: read
 jobs:
@@ -11,6 +11,7 @@ jobs:
     env:
       PYTHONHASHSEED: '71'
       MPLBACKEND: Agg
+      OPENBLAS_NUM_THREADS: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -22,6 +23,7 @@ jobs:
           test "$(git rev-parse HEAD)" = 2cd013a26390a4017e49e8f6d238ea65af8a61a8
           test "$(git rev-parse HEAD^^)" = 7631c4e47015fd3f22a9206398a17a6edd25e4d2
           test "$(git rev-parse HEAD^)" = b27c242c185995b6d9056f89fa830bf502c085cd
+          git log -3 --format=%H
           git diff --check HEAD^^ HEAD
           git diff HEAD^^ HEAD
           git show HEAD^^:gseapy/plot.py > "$RUNNER_TEMP/original.py"
@@ -53,75 +55,108 @@ jobs:
           def equal(a,b):
               for left,right in zip(a,b):
                   pd.testing.assert_frame_equal(left,right,check_exact=True)
-          import pyarrow
-          print('ARROW',pyarrow.__version__)
-          raw=[x.strip()for x in Path('tests/data/gene_list.txt').read_text().splitlines() if x.strip()]
-          print('INPUT',len(raw),len(raw[::2]))
-          def audit(nodes,edges):
-              strings=nodes.Genes.tolist()
-              genes=sorted({v for s in strings for v in s.split(';')})
-              loc={v:k for k,v in enumerate(genes)}
-              matrix=np.zeros((len(strings),len(genes)),np.int64)
+          import pyarrow as pa
+          print("ENV Arrow",pa.__version__)
+          raw=[x.strip() for x in Path('tests/data/gene_list.txt').read_text().splitlines() if x.strip()]
+          go=gp.enrich(gene_list=raw,gene_sets='tests/extdata/enrichr.GO_Biological_Process_2021.gmt',
+                       background=None,outdir=None,no_plot=True)
+          rank=gp.prerank(rnk='tests/data/temp.rnk',gene_sets='tests/extdata/enrichr.KEGG_2016.gmt',
+                          threads=4,min_size=5,max_size=1000,permutation_num=1000,
+                          outdir=None,seed=6,method='permutation',no_plot=True,verbose=False)
+          def audit(nodes,edges,col):
+              strings=nodes[col].tolist()
+              ids=sorted({v for s in strings for v in s.split(';')})
+              loc={v:k for k,v in enumerate(ids)}
+              mat=np.zeros((len(strings),len(ids)),np.int64)
               for i,s in enumerate(strings):
-                  for v in s.split(';'):matrix[i,loc[v]]=1
-              both=matrix@matrix.T
-              sizes=matrix.sum(axis=1)
+                  for v in s.split(';'):mat[i,loc[v]]=1
+              both=mat@mat.T
+              sizes=mat.sum(axis=1)
               rows,cols=np.nonzero(np.triu(both,1))
-              assert len(rows)==len(edges)
-              np.testing.assert_array_equal(rows,edges['src_idx'])
-              np.testing.assert_array_equal(cols,edges['targ_idx'])
+              assert len(rows)==len(edges)>0
+              np.testing.assert_array_equal(rows,edges.src_idx)
+              np.testing.assert_array_equal(cols,edges.targ_idx)
               matches=both[rows,cols]
               np.testing.assert_array_equal(edges.jaccard_coef,matches/(sizes[rows]+sizes[cols]-matches))
               np.testing.assert_array_equal(edges.overlap_coef,matches/np.minimum(sizes[rows],sizes[cols]))
               terms=nodes.Term.tolist()
               for i,j,edge in zip(rows,cols,edges.itertuples()):
                   assert (edge.src_name,edge.targ_name)==(terms[i],terms[j])
-                  ids=[genes[k] for k in np.flatnonzero(matrix[i]*matrix[j])]
-                  assert sorted(edge.overlap_genes.split(','))==ids
-              return int(sum(terms[i]==terms[j]for i,j in zip(rows,cols)))
-          checked=changes=duplicate_edges=0
-          for library in ['KEGG_2016','GO_Biological_Process_2021']:
-              frames=[]
-              for j,query in enumerate([raw,raw[::2]]):
-                  o=gp.enrich(gene_list=query,gene_sets=f'tests/extdata/enrichr.{library}.gmt',
-                              background=None,outdir=None,no_plot=True)
-                  frames.append(o.results.assign(query_id=j))
-                  o.close()
-              merged=pd.concat(frames,ignore_index=False)
-              assert not merged.index.is_unique and merged.Term.duplicated().any()
-              for fmt in ('object','category'):
-                  target=merged[['Term','Genes','Adjusted P-value','Overlap','query_id']].copy()
-                  target['Genes']=target.Genes.astype(fmt)
-                  target['Term']=target.Term.astype('category')
-                  target.to_parquet('groups.parquet',engine='pyarrow',index=True)
-                  table=pd.read_parquet('groups.parquet',engine='pyarrow')
-                  snapshot=table.copy(deep=True)
-                  assert not table.index.is_unique
-                  for name in target:
-                      assert target[name].tolist()==table[name].tolist(),(name,fmt)
-                  print('STORAGE',library,fmt,len(table),str(table.Genes.dtype),str(table.Term.dtype))
-                  for cap,cutoff in [(10,.05),(100,.05),(200,1.)]:
-                      nodes,edges=funcs[2](table,top_term=cap,cutoff=cutoff)
-                      dup=audit(nodes,edges)
-                      duplicate_edges+=dup
-                      fixed=funcs[1](table,top_term=cap,cutoff=cutoff)
-                      equal(fixed,(nodes,edges))
-                      control=table.astype({'Genes':object})
-                      clean=funcs[0](control,top_term=cap,cutoff=cutoff)
-                      pd.testing.assert_frame_equal(clean[1],edges,check_exact=True)
-                      before=funcs[0](table,top_term=cap,cutoff=cutoff)
-                      pd.testing.assert_frame_equal(before[0],nodes,check_exact=True)
-                      diff=not before[1].equals(edges)
-                      if diff:
-                          assert isinstance(table.Genes.dtype,pd.CategoricalDtype)
-                          changes+=1
-                      print('PAIR',library,fmt,cap,cutoff,len(nodes),len(before[1]),len(edges),'edges_changed',diff,'same_label_edges',dup)
-                      pd.testing.assert_frame_equal(snapshot,table,check_exact=True)
-                      checked+=1
-          assert checked==12 and duplicate_edges>0
-          print('SUMMARY',pd.__version__,checked,changes,duplicate_edges)
+                  assert sorted(edge.overlap_genes.split(','))==[ids[k] for k in np.flatnonzero(mat[i]*mat[j])]
+          cases=compared=blocked=original_errors=0
+          for df,col,pval,ratio in [(go.results,'Genes','Adjusted P-value','Overlap'),(rank.res2d,'Lead_genes','FDR q-val','Tag %')]:
+              source=df[['Term',col,pval,ratio]].copy()
+              source[pval]=source[pval].astype('float64')
+              source.index=range(11,len(source)*3+11,3)
+              print('INPUT',col,len(source))
+              for kind in ('string','dictionary'):
+                  stored=source.copy()
+                  if kind=='dictionary':
+                      for name in ['Term',col]:stored[name]=stored[name].astype('category')
+                  stored.to_parquet('map.parquet',engine='pyarrow',index=True)
+                  data=pd.read_parquet('map.parquet',engine='pyarrow',dtype_backend='pyarrow')
+                  print('STORAGE',kind,[(k,str(t)) for k,t in data.dtypes.items()])
+                  for name in ['Term',col]:
+                      ty=data[name].dtype
+                      assert isinstance(ty,pd.ArrowDtype),ty
+                      assert pa.types.is_dictionary(ty.pyarrow_dtype)==(kind=='dictionary')
+                  for name in source:assert source[name].tolist()==data[name].tolist()
+                  for use_ratio in (True,False):
+                      table=data if use_ratio else data.drop(columns=[ratio])
+                      plain=source if use_ratio else source.drop(columns=[ratio])
+                      saved=table.copy(deep=True)
+                      for n in (10,100):
+                          cases+=1
+                          args=dict(top_term=n,column=pval,cutoff=.05)
+                          control=funcs[0](plain.astype({col:object}),**args)
+                          outputs=[]
+                          errors=[]
+                          for f in funcs:
+                              try:
+                                  out=f(table,**args)
+                              except (AttributeError,TypeError,ValueError,NotImplementedError) as err:
+                                  out=None
+                                  errors.append((type(err).__name__,str(err)[:95]))
+                              else:
+                                  errors.append(None)
+                              outputs.append(out)
+                          pd.testing.assert_frame_equal(saved,table,check_exact=True)
+                          if outputs[2] is None:
+                              print('BLOCKED',col,kind,use_ratio,n,errors)
+                              assert errors[0]==errors[1]==errors[2] and use_ratio
+                              blocked+=1
+                              continue
+                          got=outputs[2]
+                          assert outputs[1] is not None,errors
+                          equal(outputs[1],got)
+                          assert len(got[0])==n
+                          pd.testing.assert_frame_equal(control[1],got[1],check_exact=True)
+                          for name in ['Term',col,'Hits_ratio']:
+                              assert got[0][name].tolist()==control[0][name].tolist(),name
+                          audit(*got,col)
+                          if outputs[0] is not None:equal(outputs[0],got)
+                          else:
+                              assert kind=='dictionary' and errors[0],errors
+                              original_errors+=1
+                              print('ERROR_ORIGINAL',col,kind,use_ratio,n,errors[0])
+                          print('MATCH',col,kind,use_ratio,n,len(got[1]),'original succeeded',outputs[0] is not None)
+                          compared+=1
+                          if not use_ratio:continue
+                          slots=[i for i,z in enumerate(outputs) if z is not None]
+                          times={i:[] for i in slots}
+                          for j in range(8):
+                              for k in (slots if j%2==0 else slots[::-1]):
+                                  start=time.perf_counter_ns()
+                                  out=funcs[k](table,**args)
+                                  ms=(time.perf_counter_ns()-start)*1e-6
+                                  if j>=2:times[k].append(ms)
+                                  equal(out,got)
+                          print('RESULT',col,kind,n,{k:round(statistics.median(v),3)for k,v in times.items()},'vs fix',sum(x<y for x,y in zip(times[2],times[1])))
+          go.close()
+          print('SUMMARY',pd.__version__,cases,compared,blocked,original_errors)
+          assert cases==16 and compared+blocked==cases and compared>=8
           PY
-          for version in 2.3.3 3.0.0 3.0.1 3.0.2 3.1.2; do
+          for version in 2.3.3 3.0.2 3.1.2; do
             uv pip install "pandas==$version" "pyarrow==23.0.1"
             uv run --no-sync python -u check_steps.py "$version"
             uv run --no-sync pytest -q tests/test_enrichment_map.py
