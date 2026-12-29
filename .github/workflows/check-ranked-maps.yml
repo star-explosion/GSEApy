@@ -1,0 +1,163 @@
+name: Compare preranked enrichment maps through NetworkX and Matplotlib
+on:
+  push:
+    branches: ['verify/map-prerank-render-2cd013a']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PYTHONHASHSEED: '71'
+      MPLBACKEND: Agg
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2cd013a26390a4017e49e8f6d238ea65af8a61a8
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Check candidate and base
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = 2cd013a26390a4017e49e8f6d238ea65af8a61a8
+          test "$(git rev-parse HEAD^)" = b27c242c185995b6d9056f89fa830bf502c085cd
+          test "$(git rev-parse HEAD^^)" = 7631c4e47015fd3f22a9206398a17a6edd25e4d2
+          test "$(git diff --name-only HEAD^^ HEAD)" = "$(printf 'gseapy/plot.py\ntests/test_enrichment_map.py')"
+          git diff --check HEAD^^ HEAD
+          git show HEAD^^:gseapy/plot.py > "$RUNNER_TEMP/original.py"
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86
+        with:
+          python-version: "3.13"
+      - name: Install and run map unit tests
+        run: |
+          uv sync --extra test
+          uv pip install "pandas==3.1.2" "pyarrow==23.0.1" "networkx==3.5"
+          uv run --no-sync pytest -q tests/test_enrichment_map.py
+      - name: Compare prerank, enrichment_map, NetworkX and the rendered figure
+        run: |
+          set -euo pipefail
+          cat > compare_rank.py <<'PY'
+          import gc, importlib.util, itertools, os, platform, statistics, time
+          from pathlib import Path
+          import pandas as pd, numpy as np, gseapy as gp, pyarrow as pa
+          import matplotlib.pyplot as plt, matplotlib, networkx as nx
+          assert Path(gp.__file__).samefile('gseapy/__init__.py')
+          spec=importlib.util.spec_from_file_location('gseapy._original',Path(os.environ['RUNNER_TEMP'])/'original.py')
+          base=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(base)
+          maps=[base.enrichment_map,gp.enrichment_map]
+          print('ENV',platform.python_version(),pd.__version__,np.__version__,pa.__version__,nx.__version__,matplotlib.__version__,os.environ['PYTHONHASHSEED'])
+          print('CPU',next(l for l in Path('/proc/cpuinfo').read_text().splitlines()if 'model name'in l))
+          def prerank():
+              out=gp.prerank(rnk='tests/data/temp.rnk',gene_sets='tests/extdata/enrichr.KEGG_2016.gmt',
+                             threads=4,min_size=5,max_size=1000,permutation_num=1000,
+                             outdir=None,seed=6,method='permutation',no_plot=True,verbose=False)
+              return out.res2d
+          def render(nodes,edges):
+              G=nx.from_pandas_edgelist(edges,source='src_idx',target='targ_idx',
+                                         edge_attr=['jaccard_coef','overlap_coef','overlap_genes'])
+              # Retain isolated nodes and align color and area with the explicit node order.
+              G.add_nodes_from(nodes.index)
+              fig,ax=plt.subplots(figsize=(8,8),dpi=100)
+              pos=nx.spiral_layout(G)
+              nx.draw_networkx_nodes(G,pos=pos,ax=ax,nodelist=list(nodes.index),cmap=plt.cm.RdYlBu,
+                                     node_color=list(nodes.NES),node_size=list(nodes.Hits_ratio*1000))
+              nx.draw_networkx_labels(G,pos=pos,ax=ax,labels=nodes.Term.to_dict())
+              nx.draw_networkx_edges(G,pos=pos,ax=ax,width=[G[u][v]['jaccard_coef']*10 for u,v in G.edges],edge_color='#CDDBD4')
+              fig.canvas.draw()
+              image=bytes(fig.canvas.buffer_rgba())
+              plt.close(fig)
+              return G,image
+          def audit(pair):
+              nodes,edges=pair
+              by_gene={}
+              for i,s in enumerate(nodes.Lead_genes):
+                  for name in set(s.split(';')):
+                      by_gene.setdefault(name,[]).append(i)
+              expect={}
+              for g,indices in by_gene.items():
+                  for key in itertools.combinations(indices,2):expect.setdefault(key,set()).add(g)
+              assert len(expect)==len(edges)
+              for edge,key in zip(edges.itertuples(),sorted(expect),strict=True):
+                  i,j=key
+                  assert (edge.src_idx,edge.targ_idx)==key
+                  assert (edge.src_name,edge.targ_name)==(nodes.Term.iloc[i],nodes.Term.iloc[j])
+                  a,b=(set(nodes.Lead_genes.iloc[k].split(';')) for k in key)
+                  ov=expect[key]
+                  assert set(edge.overlap_genes.split(','))==ov
+                  assert edge.jaccard_coef==len(ov)/len(a|b) and edge.overlap_coef==len(ov)/min(len(a),len(b))
+          def equal(a,b):
+              for x,y in zip(a,b,strict=True):pd.testing.assert_frame_equal(x,y,check_exact=True,check_categorical=True)
+          def summarize(label,data):
+              for key,vals in data.items():
+                  x,y=map(statistics.median,vals)
+                  print('SAMPLES',label,key,vals)
+                  print('RESULT',label,key,'ms',round(x,4),round(y,4),'saved_pct',round(100*(1-y/x),3),'wins',sum(a>b for a,b in zip(*vals)),len(vals[0]))
+          clock=time.perf_counter_ns
+          frame=prerank()
+          print('INPUT',len(frame),list(frame.columns),frame.Lead_genes.dtype)
+          print('FDR',int((frame['FDR q-val']<=0.05).sum()),frame['FDR q-val'].min(),frame['FDR q-val'].max())
+          cases=[('default',{}),('NES100',dict(column='NES',top_term=100))]
+          ref={}
+          for label,kw in cases:
+              try:
+                  pair=maps[0](frame,**kw)
+              except ValueError as err:
+                  if label!='default':raise
+                  print('DEFAULT ERROR',err)
+                  try:maps[1](frame,**kw)
+                  except ValueError as other:assert str(other)==str(err)
+                  else:raise AssertionError('different diagnostics')
+                  continue
+              audit(pair)
+              g,pixels=render(*pair)
+              assert len(pixels)==800*800*4 and len(set(pixels))>32
+              ref[label]=(pair,g,pixels)
+              trial=maps[1](frame.astype({'Lead_genes':'category'}),**kw)
+              pd.testing.assert_frame_equal(pair[1],trial[1],check_exact=True)
+              assert trial[0].Lead_genes.tolist()==pair[0].Lead_genes.tolist()
+              print('SHAPE',label,len(g),g.number_of_edges(),nx.number_of_isolates(g),len(pixels))
+              data={k:[[],[]]for k in ('tables','network_render','combined')}
+              for r in range(-2,10):
+                  for i in [r%2,1-r%2]:
+                      gc.collect()
+                      start=clock()
+                      out=maps[i](frame,**kw)
+                      middle=clock()
+                      graph,img=render(*out)
+                      stop=clock()
+                      equal(pair,out)
+                      assert nx.utils.graphs_equal(g,graph) and img==pixels
+                      if r>=0:
+                          for key,v in zip(data,(middle-start,stop-middle,stop-start)):data[key][i].append(v/1e6)
+              summarize(label,data)
+              print('MATCH',label,24,'table pairs, graphs and rendered RGBA buffers')
+          label='default' if 'default' in ref else 'NES100'
+          kw=dict(cases)[label]
+          data={k:[[],[]]for k in ('prerank','tables','network_render','total')}
+          same=0
+          for r in range(-1,6):
+              for i in (r%2,1-r%2):
+                  gc.collect()
+                  start=clock()
+                  table=prerank()
+                  ready=clock()
+                  out=maps[i](table,**kw)
+                  middle=clock()
+                  graph,img=render(*out)
+                  stop=clock()
+                  other=maps[1-i](table,**kw)
+                  equal(other,out)
+                  g,pixels=render(*other)
+                  assert nx.utils.graphs_equal(g,graph) and pixels==img
+                  if table.equals(frame):same+=1
+                  print('RUN',r,i,len(table),len(graph),graph.number_of_edges(),table.equals(frame))
+                  if r>=0:
+                      for key,v in zip(data,(ready-start,middle-ready,stop-middle,stop-start)):data[key][i].append(v/1e6)
+          summarize('pipeline_'+label,data)
+          print('MATCH pipeline',label,14,'paired on identical input, repeated rankings identical to first:',same)
+          PY
+          uv run --no-sync python -u compare_rank.py
+          git diff --exit-code HEAD -- gseapy tests
