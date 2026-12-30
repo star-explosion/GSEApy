@@ -1,0 +1,122 @@
+name: Measure enrichment map memory on GO results and a disjoint input
+on:
+  push:
+    branches: ['verify/map-allocation-05f83f2']
+permissions:
+  contents: read
+jobs:
+  memory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    env:
+      PYTHONHASHSEED: '71'
+      MPLBACKEND: Agg
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 05f83f2dfc4bb22bd1869d1c80b78597fa6ac7df
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86
+        with:
+          python-version: "3.13"
+          enable-cache: false
+      - name: Check revisions and run focused tests
+        run: |
+          set -euo pipefail
+          git log -3 --format=%H
+          test "$(git rev-parse HEAD)" = 05f83f2dfc4bb22bd1869d1c80b78597fa6ac7df
+          test "$(git rev-parse HEAD^)" = b27c242c185995b6d9056f89fa830bf502c085cd
+          test "$(git rev-parse HEAD^^)" = 7631c4e47015fd3f22a9206398a17a6edd25e4d2
+          git diff --check HEAD^^ HEAD
+          test "$(git diff --name-only HEAD^^ HEAD)" = "$(printf 'gseapy/plot.py\ntests/test_enrichment_map.py')"
+          uv sync --extra test
+          uv pip install "pandas==3.1.2" "numpy==2.4.4" "pyarrow==23.0.1"
+          uv run --no-sync pytest -q tests/test_enrichment_map.py
+          git show HEAD^^:gseapy/plot.py > old_plot.py
+      - name: Prepare the same input table once from the bundled GO data
+        run: |
+          uv run --no-sync python - <<'PY'
+          import os, platform, numpy, pandas as pd, pyarrow, gseapy as gp
+          from pathlib import Path
+          print('ENV',platform.python_version(),pd.__version__,numpy.__version__,pyarrow.__version__,os.environ['PYTHONHASHSEED'])
+          print('CPU',next(l for l in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in l))
+          assert Path(gp.__file__).samefile('gseapy/__init__.py')
+          obj=gp.enrich(gene_list='tests/data/gene_list.txt',gene_sets='tests/extdata/enrichr.GO_Biological_Process_2021.gmt',background=None,outdir=None,no_plot=True)
+          table=obj.results
+          obj.close()
+          assert (table['Adjusted P-value']<=0.05).sum()==166
+          print('SOURCE',len(table),table.Genes.dtype)
+          table.to_pickle('input.pkl')
+          pd.testing.assert_frame_equal(table,pd.read_pickle('input.pkl'),check_exact=True)
+          PY
+      - name: Measure process high water marks separately from Python allocation tracing
+        run: |
+          set -eu
+          cat > map_memory.py <<'PY'
+          import gc, importlib.util, json, os, sys, tracemalloc
+          from pathlib import Path
+          import pandas as pd, gseapy as gp
+          case, version, mode = sys.argv[1:]
+          spec=importlib.util.spec_from_file_location('gseapy._old', 'old_plot.py')
+          old=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(old)
+          assert Path(gp.enrichment_map.__code__.co_filename).samefile('gseapy/plot.py')
+          assert Path(old.enrichment_map.__code__.co_filename).samefile('old_plot.py')
+          build = {'base': old.enrichment_map, 'candidate': gp.enrichment_map}[version]
+          if case=='disjoint':
+              # Intentionally no overlap. 50,000 distinct placeholder labels.
+              table=pd.DataFrame({'Term':[f't{i}' for i in range(500)],
+                  'Adjusted P-value':[(i+1)/20000 for i in range(500)],
+                  'Genes':[';'.join(f'g{i}_{j}' for j in range(100)) for i in range(500)]})
+          else:
+              table=pd.read_pickle('input.pkl')
+          opts={'default':{},'filtered':{'top_term':1000},
+                'wide':{'top_term':1000,'cutoff':1.0},'disjoint':{'top_term':500}}[case]
+          def status():
+              rows=Path('/proc/self/status').read_text().splitlines()
+              return [int(next(r for r in rows if r.startswith(key+':')).split()[1]) for key in ('VmRSS','VmHWM')]
+          gc.collect()
+          before=status()
+          if mode=='trace':
+              tracemalloc.start()
+          nodes,edges=build(table,**opts)
+          peak=None
+          if mode=='trace':
+              peak=tracemalloc.get_traced_memory()[1]
+              tracemalloc.stop()
+          after=status()
+          expected={'filtered':(166,6020),'wide':(1000,65851),'disjoint':(500,0)}
+          if case in expected:
+              assert (len(nodes),len(edges))==expected[case]
+          if case=='default':
+              assert len(nodes)==10
+          gold=Path(case+'-gold.pkl')
+          if not gold.exists():
+              assert version=='base'
+              pd.to_pickle((nodes,edges),gold)
+          for ref,test in zip(pd.read_pickle(gold),(nodes,edges),strict=True):
+              pd.testing.assert_frame_equal(ref,test,check_exact=True,check_categorical=True)
+          print('CHECKED',json.dumps([case,version,mode,len(nodes),len(edges),before,after,peak]))
+          PY
+          uv run --no-sync python -u - <<'PY'
+          import json, statistics, subprocess, sys
+          median=statistics.median
+          for case in ['default','filtered','wide','disjoint']:
+              mem={'base':[], 'candidate':[]}
+              for idx in range(5):
+                  mode='trace' if idx==4 else 'rss'
+                  for v in (['base','candidate'] if idx%2==0 else ['candidate','base']):
+                      text=subprocess.check_output([sys.executable,'map_memory.py',case,v,mode],text=True)
+                      row,=[line for line in text.splitlines() if line.startswith('CHECKED ')]
+                      print(row)
+                      _,_,_,n,e,before,after,peak=json.loads(row.split(' ',1)[1])
+                      if mode=='rss':
+                          mem[v].append([*before,*after,after[1]-before[0]])
+                      else:
+                          print('TRACED_BYTES',case,n,e,v,peak)
+              for v in mem:
+                  print('MEDIAN_KIB',case,v,'before rss hwm, after rss hwm, after hwm minus before rss',list(map(median,zip(*mem[v]))))
+          PY
+          git diff --exit-code HEAD -- gseapy tests
