@@ -46,7 +46,7 @@ jobs:
           obj=gp.enrich(gene_list='tests/data/gene_list.txt',gene_sets='tests/extdata/enrichr.GO_Biological_Process_2021.gmt',background=None,outdir=None,no_plot=True)
           table=obj.results
           obj.close()
-          assert (table['Adjusted P-value']<=0.05).sum()==166
+          assert table.index.is_unique and (table['Adjusted P-value']<=0.05).sum()==166
           print('SOURCE',len(table),table.Genes.dtype)
           table.to_pickle('input.pkl')
           pd.testing.assert_frame_equal(table,pd.read_pickle('input.pkl'),check_exact=True)
@@ -87,11 +87,62 @@ jobs:
               peak=tracemalloc.get_traced_memory()[1]
               tracemalloc.stop()
           after=status()
-          expected={'filtered':(166,6020),'wide':(1000,65851),'disjoint':(500,0)}
+          expected={'filtered':(166,6020),'default':(10,45),'disjoint':(500,0)}
           if case in expected:
-              assert (len(nodes),len(edges))==expected[case]
-          if case=='default':
-              assert len(nodes)==10
+              assert (len(nodes),len(edges))==expected[case], (case,len(nodes),len(edges))
+          if case=='wide':
+              assert len(nodes)==1000
+          assert nodes.Term.is_unique and table.Term.is_unique
+          assert len(set(nodes.Term))==len(nodes)
+          if mode=='trace':
+              # Validate selected terms and all edges independently of the pairwise loop.
+              import itertools, numpy as np
+              from collections import defaultdict
+              score=table.set_index('Term')['Adjusted P-value']
+              score=score[score<=opts.get('cutoff',0.05)]
+              ranks=np.log10(1.0/score.clip(lower=np.finfo(float).tiny))
+              boundary=ranks.nlargest(len(nodes)).iloc[-1]
+              must=set(ranks[ranks>boundary].index)
+              tied=set(ranks[ranks==boundary].index)
+              chosen=set(nodes.Term)
+              assert must <= chosen <= must|tied
+              genes=table.set_index('Term').Genes.to_dict()
+              def incidence(labels):
+                  index=defaultdict(list)
+                  sizes=[]
+                  shared=defaultdict(set)
+                  for i,label in enumerate(labels):
+                      terms=set(genes[label].split(';'))
+                      sizes.append(len(terms))
+                      for term in terms:
+                          index[term].append(i)
+                  for term,group in index.items():
+                      for pair in itertools.combinations(group,2):
+                          shared[pair].add(term)
+                  return shared,sizes
+              shared,sizes=incidence(list(nodes.Term))
+              print('REFERENCE',case,version,len(nodes),len(edges),len(shared),'strict',len(must),'tied',len(tied),'selected',len(chosen & tied),file=sys.stderr)
+              assert len(edges)==len(shared)
+              names=nodes.Term.tolist()
+              for pair,edge in zip(sorted(shared),edges.itertuples(),strict=True):
+                  i,j=pair
+                  assert (edge.src_idx,edge.targ_idx)==pair
+                  assert (edge.src_name,edge.targ_name)==(names[i],names[j])
+                  assert set(edge.overlap_genes.split(','))==shared[pair]
+                  overlap=len(shared[pair])
+                  assert edge.overlap_coef==overlap/min(sizes[i],sizes[j])
+                  assert edge.jaccard_coef==overlap/(sizes[i]+sizes[j]-overlap)
+              if case=='wide' and version=='base':
+                  # Change only the order of the tied rows in the input, leaving all scores unchanged.
+                  ids=table.index[table.Term.isin(tied)].tolist()
+                  reordered=dict(zip(ids,ids[::-1]))
+                  perm=table.loc[[reordered.get(i,i) for i in table.index]].reset_index(drop=True)
+                  alternate,other=old.enrichment_map(perm,**opts)
+                  changed=set(alternate.Term)^chosen
+                  assert changed<=tied
+                  reference,_=incidence(list(alternate.Term))
+                  assert len(other)==len(reference)
+                  print('REVERSE_TIES',len(changed),len(edges),len(other),file=sys.stderr)
           gold=Path(case+'-gold.pkl')
           if not gold.exists():
               assert version=='base'
